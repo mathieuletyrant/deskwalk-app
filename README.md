@@ -44,7 +44,7 @@ Apple Silicon, macOS 26. Allow Bluetooth on the first launch. Update with `brew 
 > [!IMPORTANT]
 > The pad accepts **one** Bluetooth connection. Quit KS Fit on your phone (or turn the phone's Bluetooth off), or the Mac never finds it.
 
-Supported: WalkingPad **A1, R1, C2, P1** (the KingSmith `FE00` protocol). The app connects to the first device whose name contains `walkingpad` or starts with `KS-`.
+Supported: WalkingPad **A1, R1, C2, P1** (the KingSmith `FE00` protocol) and the newer **C2** firmware (`KS-AP-C2`, standard FTMS service `1826`). The app connects to the first device whose name contains `walkingpad` or starts with `KS-`.
 
 ## ⌨️ Launchers
 

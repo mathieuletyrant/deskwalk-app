@@ -8,6 +8,29 @@ func int3(_ b: [UInt8], _ i: Int) -> Int { Int(b[i]) << 16 | Int(b[i + 1]) << 8 
 
 struct Stats { var belt = 0, speed = 0.0, time = 0, distKm = 0.0, steps = 0 }
 
+// Newer C2 (KS-AP-C2) firmware drops FE00 for the standard FTMS service 1826: control point 2AD9, treadmill data 2ACD.
+func ftms(_ op: UInt8, _ args: UInt8...) -> [UInt8] { [op] + args }
+func ftmsSpeed(_ kmh: Double) -> [UInt8] {
+    let v = UInt16((min(6, max(1, kmh)) * 100).rounded())  // 2AD4: 1.0 to 6.0 km/h, 0.01 km/h units
+    return ftms(0x02, UInt8(v & 0xFF), UInt8(v >> 8))
+}
+
+// FTMS Treadmill Data: fields present by flag bit, little endian. Bit 13 (RFU in the spec) is KingSmith's step count, 3 bytes.
+func parseFTMS(_ m: [UInt8]) -> Stats? {
+    guard m.count >= 2 else { return nil }
+    let flags = Int(m[0]) | Int(m[1]) << 8
+    let sizes = [2, 2, 3, 4, 4, 1, 1, 5, 1, 1, 2, 2, 4, 3]
+    var at = 2, field: [Int: Int] = [:]
+    for (bit, size) in sizes.enumerated() where bit == 0 ? flags & 1 == 0 : flags & 1 << bit != 0 {
+        guard at + size <= m.count else { return nil }
+        field[bit] = (0..<min(size, 3)).reduce(0) { $0 | Int(m[at + $1]) << (8 * $1) }
+        at += size
+    }
+    let speed = Double(field[0] ?? 0) / 100
+    return Stats(belt: speed > 0 ? 1 : 0, speed: speed, time: field[10] ?? 0,
+                 distKm: Double(field[2] ?? 0) / 1000, steps: field[13] ?? 0)
+}
+
 func parse(_ m: [UInt8]) -> Stats? {
     guard m.count >= 14, m[0] == 0xF8, m[1] == 0xA2 else { return nil }
     return Stats(belt: Int(m[2]), speed: Double(m[3]) / 10, time: int3(m, 5), distKm: Double(int3(m, 8)) / 100, steps: int3(m, 11))
@@ -41,6 +64,7 @@ final class Pad: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var writer: CBCharacteristic?
+    private var isFTMS = false
     private var queue: [[UInt8]] = []
     private var lastRun: Stats?
     var stats = Stats()
@@ -55,22 +79,31 @@ final class Pad: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     // manual mode, start belt, wait out the ~3 s countdown (stat polls), then the default speed
+    // FTMS: each command asks for control first (00); an empty entry just waits a tick.
     func go(_ kmh: Double) {
-        queue += [cmd(2, 1), cmd(4, 1)] + Array(repeating: cmd(0, 0), count: 6)
+        queue += isFTMS ? [ftms(0x00), ftms(0x07)] + Array(repeating: [], count: 6)
+                        : [cmd(2, 1), cmd(4, 1)] + Array(repeating: cmd(0, 0), count: 6)
         setSpeed(kmh)
     }
-    func stop() { queue.append(cmd(1, 0)) }
-    func setSpeed(_ kmh: Double) { queue.append(cmd(1, UInt8(min(60, max(0, kmh * 10)).rounded()))) }
+    // The FTMS pad refuses stop (08 01) while running (result 05): pause (08 02) first.
+    func stop() { queue += isFTMS ? [ftms(0x00), ftms(0x08, 0x02), ftms(0x00), ftms(0x08, 0x01)] : [cmd(1, 0)] }
+    func setSpeed(_ kmh: Double) {
+        queue += isFTMS ? [ftms(0x00), ftmsSpeed(kmh)] : [cmd(1, UInt8(min(60, max(0, kmh * 10)).rounded()))]
+    }
 
     private func tick() {
         guard let p = peripheral, let w = writer else { return }
-        let bytes = queue.isEmpty ? cmd(0, 0) : queue.removeFirst()
+        // Legacy pads only report when polled (0, 0); FTMS pushes its data every second.
+        let bytes = queue.isEmpty ? (isFTMS ? [] : cmd(0, 0)) : queue.removeFirst()
+        guard !bytes.isEmpty else { return }
         p.writeValue(Data(bytes), for: w, type: w.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse)
     }
 
     private func rescan() {
         writer = nil
         peripheral = nil
+        isFTMS = false
+        queue = []
         onChange()
         if central.state == .poweredOn { central.scanForPeripherals(withServices: nil) }
     }
@@ -88,24 +121,27 @@ final class Pad: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         c.connect(p)
     }
 
-    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices([CBUUID(string: "FE00")]) }
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices([CBUUID(string: "FE00"), CBUUID(string: "1826")]) }
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { rescan() }
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { rescan() }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        p.services?.forEach { p.discoverCharacteristics([CBUUID(string: "FE01"), CBUUID(string: "FE02")], for: $0) }
+        p.services?.forEach { p.discoverCharacteristics(["FE01", "FE02", "2ACD", "2AD9"].map { CBUUID(string: $0) }, for: $0) }
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         for ch in s.characteristics ?? [] {
             if ch.uuid == CBUUID(string: "FE01") { p.setNotifyValue(true, for: ch) }
             if ch.uuid == CBUUID(string: "FE02") { writer = ch }
+            if ch.uuid == CBUUID(string: "2ACD") { p.setNotifyValue(true, for: ch) }
+            // The control point only answers writes once its indications are on.
+            if ch.uuid == CBUUID(string: "2AD9") { p.setNotifyValue(true, for: ch); writer = ch; isFTMS = true }
         }
         onChange()
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        guard let d = ch.value, let s = parse([UInt8](d)) else { return }
+        guard let d = ch.value, let s = ch.uuid == CBUUID(string: "2ACD") ? parseFTMS([UInt8](d)) : parse([UInt8](d)) else { return }
         if s.belt == 1 {
             lastRun = s
         } else if let run = lastRun {
@@ -199,6 +235,11 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(cmd(4, 1) == [0xF7, 0xA2, 4, 1, 0xA7, 0xFD])
     let s = parse([0xF8, 0xA2, 1, 35, 1, 0, 1, 44, 0, 0, 123, 0, 4, 210, 0])!
     precondition(s.belt == 1 && s.speed == 3.5 && s.time == 300 && s.distKm == 1.23 && s.steps == 1234)
+    // Captured from a KS-AP-C2 at 1.0 km/h, 13 s in.
+    let f = parseFTMS([0x84, 0x24, 0x64, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x0d, 0, 0xd2, 0x04, 0])!
+    precondition(f.belt == 1 && f.speed == 1.0 && f.time == 13 && f.distKm == 0.016 && f.steps == 1234)
+    precondition(parseFTMS([0x84, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])!.belt == 0)
+    precondition(ftmsSpeed(3.5) == [0x02, 0x5E, 0x01] && ftmsSpeed(9) == [0x02, 0x58, 0x02])
     print("selftest ok")
     exit(0)
 }
